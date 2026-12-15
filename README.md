@@ -143,3 +143,65 @@ cd /var/www/role-auth-laravel-rust
 hash -r
 cargo run --locked -- serve --host 127.0.0.1 --port 8001
 http://127.0.0.1:8001/up
+
+## Build and deploy
+
+```bash
+# 1. Toolchain + tests (the docs test expects DOCS_ENABLED unset)
+export PATH="$HOME/.cargo/bin:$PATH"
+cd /var/www/role-auth-laravel-rust
+DOCS_ENABLED=false cargo test --locked
+
+# 2. Build the optimized binary
+cargo build --release --locked
+ls -lh target/release/role-auth-api
+
+#    Or produce a source-free tarball (binary + .env + .env.example + storage/logs):
+./scripts/package.sh
+#    -> deploy/role-auth-api-<version>-<timestamp>.tar.gz
+#    Copy that tarball to the server and unpack it there; no Rust or source is needed.
+#    The binary must match the server's OS/CPU (here: linux x86_64, glibc).
+
+# 3. Deploy artifacts. Migrations, seeders and the OpenAPI spec are compiled into
+#    the binary, so only the binary, .env and a writable storage/logs are needed.
+#    (This machine has no sudo; run these steps on a host where you have root.)
+sudo install -d -m 0755 /opt/role-auth-api /opt/role-auth-api/storage/logs
+sudo install -m 0755 target/release/role-auth-api /opt/role-auth-api/role-auth-api
+sudo install -m 0600 .env /opt/role-auth-api/.env
+
+# 4. Prepare the target database (first deploy only)
+cd /opt/role-auth-api
+./role-auth-api migrate
+# APP_ENV=production refuses the default admin password: set SEED_ADMIN_PASSWORD in .env
+./role-auth-api db:seed
+
+# 5. Run as a service (port 8000 is often taken by another app on this box)
+sudo tee /etc/systemd/system/role-auth-api.service >/dev/null <<'UNIT'
+[Unit]
+Description=Role-Based Auth API (Laravel for Rust)
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/role-auth-api
+EnvironmentFile=/opt/role-auth-api/.env
+ExecStart=/opt/role-auth-api/role-auth-api serve --host 127.0.0.1 --port 8001
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable --now role-auth-api
+sudo systemctl status role-auth-api --no-pager
+
+# 6. Verify through the reverse proxy / local port
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8001/up
+```
+
+> Production: set `APP_ENV=production`, a strong `SEED_ADMIN_PASSWORD`, leave `DOCS_ENABLED` unset,
+> use HTTPS only (terminate TLS in nginx/Caddy in front of `127.0.0.1:8001`), and keep `.env` readable
+> only by the service user. Without systemd, run `./role-auth-api serve --host 127.0.0.1 --port 8001`
+> directly from `/opt/role-auth-api`.

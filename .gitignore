@@ -3,3 +3,4 @@
 .env.testing
 /storage/logs/*
 !/storage/logs/.gitkeep
+/deploy
