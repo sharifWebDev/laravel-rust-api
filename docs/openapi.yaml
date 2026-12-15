@@ -1,0 +1,362 @@
+openapi: 3.1.0
+info:
+  title: Role-Based Auth API
+  version: 1.0.0
+  description: |
+    Authentication, roles & permissions (RBAC) API built with **Laravel for Rust**.
+
+    * Access tokens are short-lived opaque bearer tokens; refresh tokens are **single-use** and rotate on every refresh.
+      Replaying a used refresh token revokes the whole token family.
+    * Authorization is permission based (`users:read`, `roles:update`, ...) and evaluated against the database on every
+      request, so role changes and account disabling apply immediately.
+    * Send the access token as `Authorization: Bearer <token>`.
+    * Errors use the framework's JSON shape: `{ "message": "...", "errors": { "field": ["..."] } }`.
+servers:
+  - url: /
+tags:
+  - name: Authentication
+  - name: Users
+  - name: Roles
+  - name: Permissions
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/auth/register:
+    post:
+      tags: [Authentication]
+      summary: Create an account (gets ROLE_USER, no management permissions)
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RegisterRequest' } } } }
+      responses:
+        '201': { description: Account created, content: { application/json: { schema: { $ref: '#/components/schemas/AuthResponse' } } } }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      summary: Log in
+      description: After 5 failed attempts the account is locked for 15 minutes; during a lockout even the correct password gets the generic 401.
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LoginRequest' } } } }
+      responses:
+        '200': { description: Authenticated, content: { application/json: { schema: { $ref: '#/components/schemas/AuthResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Account disabled or locked by an administrator, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/refresh-token:
+    post:
+      tags: [Authentication]
+      summary: Rotate the token pair (the presented refresh token becomes invalid)
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/TokenRequest' } } } }
+      responses:
+        '200': { description: New token pair, content: { application/json: { schema: { $ref: '#/components/schemas/AuthResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/logout:
+    post:
+      tags: [Authentication]
+      summary: Revoke a refresh-token family (idempotent)
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/TokenRequest' } } } }
+      responses:
+        '200': { description: Signed out, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+  /api/v1/auth/me:
+    get:
+      tags: [Authentication]
+      summary: The authenticated user
+      responses:
+        '200': { description: Current user, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/change-password:
+    post:
+      tags: [Authentication]
+      summary: Change own password (revokes every session)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ChangePasswordRequest' } } } }
+      responses:
+        '200': { description: Password changed, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/users:
+    get:
+      tags: [Users]
+      summary: List users (requires users:read)
+      parameters: [ { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Size' } ]
+      responses:
+        '200': { description: Page of users, content: { application/json: { schema: { $ref: '#/components/schemas/UserPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Users]
+      summary: Create a user with roles (requires users:create)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CreateUserRequest' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/users/{user}:
+    parameters: [ { $ref: '#/components/parameters/UserId' } ]
+    get:
+      tags: [Users]
+      summary: Get a user (requires users:read)
+      responses:
+        '200': { description: The user, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Users]
+      summary: Update profile fields; disabling/locking ends all sessions (requires users:update)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UpdateUserRequest' } } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '400': { description: You cannot disable or lock your own account, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    delete:
+      tags: [Users]
+      summary: Delete a user (requires users:delete)
+      responses:
+        '200': { description: Deleted, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+        '400': { description: You cannot delete your own account, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/users/{user}/roles:
+    patch:
+      tags: [Users]
+      summary: Replace a user's roles (requires users:update)
+      parameters: [ { $ref: '#/components/parameters/UserId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AssignRolesRequest' } } } }
+      responses:
+        '200': { description: Roles replaced, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/roles:
+    get:
+      tags: [Roles]
+      summary: List roles (requires roles:read)
+      parameters: [ { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Size' } ]
+      responses:
+        '200': { description: Page of roles, content: { application/json: { schema: { $ref: '#/components/schemas/RolePage' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Roles]
+      summary: Create a role (requires roles:create)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RoleRequest' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Role' } } } }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/roles/{role}:
+    parameters: [ { $ref: '#/components/parameters/RoleId' } ]
+    get:
+      tags: [Roles]
+      summary: Get a role (requires roles:read)
+      responses:
+        '200': { description: The role, content: { application/json: { schema: { $ref: '#/components/schemas/Role' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Roles]
+      summary: Update a role; built-in roles cannot be renamed (requires roles:update)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RoleRequest' } } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Role' } } } }
+        '400': { description: Built-in role, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    delete:
+      tags: [Roles]
+      summary: Delete a role; built-in roles cannot be deleted (requires roles:delete)
+      responses:
+        '200': { description: Deleted, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+        '400': { description: Built-in role, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/roles/{role}/permissions:
+    patch:
+      tags: [Roles]
+      summary: Replace a role's permissions (requires roles:update)
+      parameters: [ { $ref: '#/components/parameters/RoleId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AssignPermissionsRequest' } } } }
+      responses:
+        '200': { description: Permissions replaced, content: { application/json: { schema: { $ref: '#/components/schemas/Role' } } } }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/permissions:
+    get:
+      tags: [Permissions]
+      summary: List permissions (requires permissions:read)
+      parameters: [ { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Size' } ]
+      responses:
+        '200': { description: Page of permissions, content: { application/json: { schema: { $ref: '#/components/schemas/PermissionPage' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Permissions]
+      summary: Create a permission (requires permissions:create)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PermissionRequest' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Permission' } } } }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/permissions/{permission}:
+    parameters: [ { $ref: '#/components/parameters/PermissionId' } ]
+    get:
+      tags: [Permissions]
+      summary: Get a permission (requires permissions:read)
+      responses:
+        '200': { description: The permission, content: { application/json: { schema: { $ref: '#/components/schemas/Permission' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Permissions]
+      summary: Update a permission; built-in ones cannot be renamed (requires permissions:update)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PermissionRequest' } } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Permission' } } } }
+        '400': { description: Built-in permission, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    delete:
+      tags: [Permissions]
+      summary: Delete a permission; built-in ones cannot be deleted (requires permissions:delete)
+      responses:
+        '200': { description: Deleted, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+        '400': { description: Built-in permission, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+  parameters:
+    Page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    Size: { name: size, in: query, description: Page size (clamped to 1..100), schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+    UserId: { name: user, in: path, required: true, schema: { type: string, format: uuid } }
+    RoleId: { name: role, in: path, required: true, schema: { type: string, format: uuid } }
+    PermissionId: { name: permission, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Unauthorized: { description: Missing/invalid/expired token or wrong credentials, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Forbidden: { description: Missing the required permission, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    NotFound: { description: Resource not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    ValidationFailed: { description: Validation failed, content: { application/json: { schema: { $ref: '#/components/schemas/ValidationError' } } } }
+    TooManyRequests: { description: Rate limit exceeded, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  schemas:
+    Error:
+      type: object
+      properties: { message: { type: string } }
+    ValidationError:
+      type: object
+      properties:
+        message: { type: string }
+        errors: { type: object, additionalProperties: { type: array, items: { type: string } } }
+    Message:
+      type: object
+      properties: { message: { type: string } }
+    RegisterRequest:
+      type: object
+      required: [full_name, email, password]
+      properties:
+        full_name: { type: string, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 190 }
+        password: { type: string, format: password, minLength: 8, maxLength: 72, description: Upper + lower case and a digit }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: admin@example.com }
+        password: { type: string, format: password }
+    TokenRequest:
+      type: object
+      required: [refresh_token]
+      properties: { refresh_token: { type: string } }
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: { type: string, format: password }
+        new_password: { type: string, format: password, minLength: 8, maxLength: 72 }
+    CreateUserRequest:
+      type: object
+      required: [full_name, email, password, role_ids]
+      properties:
+        full_name: { type: string, maxLength: 120 }
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+        role_ids: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: uuid } }
+    UpdateUserRequest:
+      type: object
+      required: [full_name, email, enabled, account_non_locked]
+      properties:
+        full_name: { type: string }
+        email: { type: string, format: email }
+        enabled: { type: boolean }
+        account_non_locked: { type: boolean }
+    AssignRolesRequest:
+      type: object
+      required: [role_ids]
+      properties: { role_ids: { type: array, minItems: 1, items: { type: string, format: uuid } } }
+    RoleRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, example: ROLE_MANAGER, description: Upper-snake-case }
+        description: { type: [string, 'null'], maxLength: 255 }
+    AssignPermissionsRequest:
+      type: object
+      required: [permission_ids]
+      properties: { permission_ids: { type: array, minItems: 1, items: { type: string, format: uuid } } }
+    PermissionRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, example: 'reports:read', description: "'resource:action'" }
+        description: { type: [string, 'null'], maxLength: 255 }
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        full_name: { type: string }
+        email: { type: string, format: email }
+        enabled: { type: boolean }
+        account_non_locked: { type: boolean }
+        roles: { type: array, items: { type: string } }
+        permissions: { type: array, items: { type: string } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Role:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        permissions: { type: array, items: { type: string } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Permission:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AuthResponse:
+      type: object
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string, example: Bearer }
+        expires_in_ms: { type: integer }
+        user: { $ref: '#/components/schemas/User' }
+    PageMeta:
+      type: object
+      properties:
+        current_page: { type: integer }
+        first_page_url: { type: string }
+        from: { type: [integer, 'null'] }
+        last_page: { type: integer }
+        last_page_url: { type: string }
+        next_page_url: { type: [string, 'null'] }
+        path: { type: string }
+        per_page: { type: integer }
+        prev_page_url: { type: [string, 'null'] }
+        to: { type: [integer, 'null'] }
+        total: { type: integer }
+    UserPage:
+      allOf:
+        - { $ref: '#/components/schemas/PageMeta' }
+        - { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/User' } } } }
+    RolePage:
+      allOf:
+        - { $ref: '#/components/schemas/PageMeta' }
+        - { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Role' } } } }
+    PermissionPage:
+      allOf:
+        - { $ref: '#/components/schemas/PageMeta' }
+        - { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Permission' } } } }

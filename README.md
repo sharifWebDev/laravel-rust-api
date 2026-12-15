@@ -1,0 +1,91 @@
+# Role-Based Auth API — Laravel for Rust
+
+The same API as the Spring Boot / Django / Axum / Laravel-PHP versions — JWT-style token auth,
+roles, permissions, users CRUD, API docs — built with **[Laravel for Rust](https://laravel.com/rust)**
+(`laravel-rust` 0.2, a full-stack framework on Axum + Tokio), the way the framework intends:
+macro-driven models, validated inputs, policies, request guards, and no extra repository layer.
+
+> **Verified:** `cargo check` (0 warnings), **20 integration tests** against real PostgreSQL, and a live run of the
+> binary (`migrate` → `db:seed` → `serve` → login, paginated lists, validation/error bodies, self-delete guard,
+> Swagger UI). **Toolchain caveat:** the framework declares Rust ≥ 1.99; I could only get 1.97 in my sandbox and
+> built with `--ignore-rust-version`. It compiled and passed everything, and 1.99+ is a superset, but run
+> `cargo test` once on your machine to confirm. Laravel for Rust is **0.x beta**: expect breaking changes.
+
+## Quick start
+
+```bash
+cp .env.example .env              # set DATABASE_URL
+createdb role_auth
+cargo run -- migrate              # schema
+cargo run -- db:seed              # permissions, ROLE_ADMIN, ROLE_USER, admin account
+cargo run -- serve                # http://127.0.0.1:8000
+cargo test                        # per-test isolated database copies; needs CREATEDB rights
+```
+
+* Swagger UI: `http://localhost:8000/api/docs` (set `DOCS_ENABLED=true`; **off by default**)
+* Default admin: `admin@example.com` / `Admin@12345` (refused when `APP_ENV=production`; set `SEED_ADMIN_PASSWORD`)
+* Housekeeping: `cargo run -- tokens:purge` (scheduled daily; run `schedule:work` or a cron entry for `schedule:run`)
+
+## Structure
+
+```
+database/migrations/   users, roles, permissions, role_user, permission_role, access_tokens, refresh_tokens
+database/seeders/      rbac seeder (idempotent)
+docs/openapi.yaml      OpenAPI 3.1 document (hand-maintained - the framework has no generator)
+src/
+├── models/            User, Role, Permission, AccessToken, RefreshToken  (UUIDv7 keys, #[model])
+├── policies/          UserPolicy, RolePolicy, PermissionPolicy  (permission-backed #[policy] abilities)
+├── services/          access (permission lookup), tokens (issue / rotate / revoke)
+├── http/
+│   ├── guards.rs      ApiTokens  - stateless bearer-token RequestGuard
+│   ├── inputs/        validated request structs with #[validate(authorize(Policy::ability))]
+│   ├── handlers/      auth, users, roles, permissions, docs
+│   ├── responses.rs   explicit response structs (models are never serialised directly)
+│   ├── middleware/    security headers
+│   └── errors.rs      ApiError (status per variant)
+├── routes/api.rs      /api/v1/... with Throttle + Authenticate::via::<ApiTokens>()
+└── config/security.rs env-driven security knobs
+tests/                 auth.rs, rbac.rs (+ support helpers)
+```
+
+Layering follows the framework's guidance (models + policies + inputs + handlers, plain service
+functions) instead of the repository/service stack of the other versions: `laravel-rust` models already
+*are* the query layer, and its docs advise against wrapping them.
+
+## Security design
+
+| Concern | Implementation |
+|---|---|
+| Passwords | Framework `PasswordHash` (**bcrypt**, `BCRYPT_ROUNDS`, default 12, ≤72 bytes — the framework has no Argon2id option); policy `8+ chars, mixed case, numbers`; hashes never serialised |
+| Access tokens | 64-char CSPRNG opaque tokens, **only the SHA-256 is stored**, 15-minute expiry, resolved by the `ApiTokens` request guard |
+| Refresh tokens | Single-use rotation; the old token is spent by a conditional `UPDATE` (a race has exactly one winner); **replaying a spent token revokes the whole family** and all access tokens |
+| Authorization | `#[validate(authorize(Policy::ability))]` runs **before** validation (403 before any field/uniqueness probing); permissions read from the DB on every request, so role changes/disabling apply immediately |
+| Account state | Disabled/locked accounts can't authenticate; disabling, locking, password change and refresh-reuse end all sessions |
+| Brute force | Per-account lockout (5 failures → 15 min; atomic counter) + per-IP `Throttle` (10/min on credential endpoints, 120/min elsewhere); during a lockout even the correct password gets the generic 401 |
+| Enumeration | Identical 401 for wrong email/password; a hash is computed for unknown emails to even out timing; UUIDv7 ids |
+| Least privilege | `ROLE_USER` has **no** management permissions; built-in roles/permissions can't be renamed/deleted; admins can't delete/disable themselves |
+| Hardening | `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, `no-store`, CSP `default-src 'none'` (docs page gets a narrowly widened CSP), docs disabled by default |
+| ACID | multi-step writes run in `db::transaction`; DB `UNIQUE` / `FOREIGN KEY` constraints are the final guard |
+
+## Endpoints (all under `/api/v1`)
+
+| Method | Path | Requires |
+|---|---|---|
+| POST | `/auth/register` `/auth/login` `/auth/refresh-token` `/auth/logout` | public (throttled) |
+| GET / POST | `/auth/me` / `/auth/change-password` | access token |
+| GET, POST | `/users` | `users:read` / `users:create` |
+| GET, PUT, DELETE | `/users/{user}` | `users:read` / `update` / `delete` |
+| PATCH | `/users/{user}/roles` | `users:update` |
+| GET, POST · GET, PUT, DELETE · PATCH `/{role}/permissions` | `/roles…` | `roles:*` |
+| GET, POST · GET, PUT, DELETE | `/permissions…` | `permissions:*` |
+| GET | `/up` (root) | health check |
+
+## Differences from the other backends
+
+* Responses and errors use the framework's **native JSON**: resources are returned directly (no
+  `{success,data}` envelope), lists use the Laravel paginator shape (`data`, `current_page`, `total`, …),
+  errors are `{"message", "errors"?}`, and validation failures are **422**.
+* bcrypt instead of Argon2id (framework limitation).
+* The OpenAPI spec is written by hand; keep `docs/openapi.yaml` in sync when you add routes.
+* Production checklist: `APP_ENV=production`, strong `SEED_ADMIN_PASSWORD`, `CACHE_STORE=redis`, HTTPS only,
+  leave `DOCS_ENABLED` unset.
