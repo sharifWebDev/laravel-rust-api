@@ -89,3 +89,57 @@ functions) instead of the repository/service stack of the other versions: `larav
 * The OpenAPI spec is written by hand; keep `docs/openapi.yaml` in sync when you add routes.
 * Production checklist: `APP_ENV=production`, strong `SEED_ADMIN_PASSWORD`, `CACHE_STORE=redis`, HTTPS only,
   leave `DOCS_ENABLED` unset.
+
+
+
+
+## Setup commands used on this machine
+
+```bash
+# 1. Rust: the system cargo was 1.75 (too old for edition 2024 / laravel-rust 0.2).
+#    Install a recent stable toolchain with rustup and make it the active cargo/rustc.
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+  -y --profile minimal --default-toolchain stable --no-modify-path
+export PATH="$HOME/.cargo/bin:$PATH"        # rustc/cargo 1.100.1 here
+# This PATH export is already persisted in ~/.bashrc and ~/.profile, and the
+# rustup proxies are symlinked into ~/.local/bin, so new shells work directly.
+# In a shell that already ran `cargo`, clear the cached path once with `hash -r`.
+
+# 2. PostgreSQL: create the database (use the local postgres role's password).
+export PGPASSWORD='<local postgres password>'
+createdb -U postgres -h 127.0.0.1 role_auth
+
+# 3. .env: copy .env.example and set DATABASE_URL for the new database.
+#    Special characters in the password must be URL-encoded in the URL
+#    (e.g. % -> %25, * -> %2A, [ -> %5B, > -> %3E). Then verify:
+set -a && . ./.env && set +a
+psql "$DATABASE_URL" -tAc 'select current_database(), current_user'
+
+# 4. Build check, schema and seed data.
+cargo check --locked
+cargo run --locked -- migrate               # 8 migrations
+cargo run --locked -- db:seed               # 2 roles, 12 permissions, admin user
+
+# 5. Run the API. Port 8000 was already taken by another app on this machine,
+#    so the server was started on 8001 instead.
+target/debug/role-auth-api serve --host 127.0.0.1 --port 8001
+
+# 6. Smoke test from another shell.
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8001/up
+curl -sS -X POST http://127.0.0.1:8001/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"admin@example.com","password":"Admin@12345"}'
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8001/api/docs
+
+# 7. Tests (20/20 pass). The docs test assumes DOCS_ENABLED is unset, while
+#    this .env enables Swagger UI, so override it for the test run only.
+DOCS_ENABLED=false cargo test --locked
+```
+
+> The database password is **not** written here: read it from your local setup and keep it
+> URL-encoded in `.env` (the file is gitignored). The server stays running in the background
+> on port 8001; start it again with the `serve` command above after a reboot.
+cd /var/www/role-auth-laravel-rust
+hash -r
+cargo run --locked -- serve --host 127.0.0.1 --port 8001
+http://127.0.0.1:8001/up
