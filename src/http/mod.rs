@@ -1,6 +1,7 @@
-pub mod errors;
+pub mod api_response;
+pub mod controllers;
+pub mod exception_handler;
 pub mod guards;
-pub mod handlers;
 pub mod inputs;
 pub mod middleware;
-pub mod responses;
+pub mod resources;

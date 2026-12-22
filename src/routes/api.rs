@@ -3,7 +3,7 @@ use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
 use crate::http::guards::ApiTokens;
-use crate::http::handlers::{auth, docs, permissions, roles, users};
+use crate::http::controllers::{auth_controller as auth, docs_controller as docs, permission_controller as permissions, role_controller as roles, user_controller as users};
 
 // Served under /api (the framework's API prefix); the versioned prefix is added here.
 pub fn routes(route: &mut Router) {

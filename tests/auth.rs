@@ -56,7 +56,7 @@ async fn refresh_rotates_and_reuse_revokes_the_whole_family(app: Application) ->
 
     let (status, body) = post(&app, "/api/v1/auth/refresh-token", None, json!({ "refresh_token": first })).await;
     assert_eq!(status, 200, "{body}");
-    let second = body["refresh_token"].as_str().unwrap().to_owned();
+    let second = result(&body)["refresh_token"].as_str().unwrap().to_owned();
     assert_ne!(first, second);
 
     // Replaying the spent token is treated as theft and burns its descendant too.
@@ -127,7 +127,7 @@ async fn tampered_and_missing_tokens_are_rejected(app: Application) -> laravel::
 
     let (status, body) = get(&app, "/api/v1/auth/me", Some(&token)).await;
     assert_eq!(status, 200);
-    assert_eq!(body["email"], "tamper@example.com");
+    assert_eq!(result(&body)["email"], "tamper@example.com");
     Ok(())
 }
 

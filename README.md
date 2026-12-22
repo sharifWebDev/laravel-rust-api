@@ -3,9 +3,9 @@
 The same API as the Spring Boot / Django / Axum / Laravel-PHP versions — JWT-style token auth,
 roles, permissions, users CRUD, API docs — built with **[Laravel for Rust](https://laravel.com/rust)**
 (`laravel-rust` 0.2, a full-stack framework on Axum + Tokio), the way the framework intends:
-macro-driven models, validated inputs, policies, request guards, and no extra repository layer.
+macro-driven models, validated inputs, policies and request guards - organised as **Controller → Service → Repository → Model**.
 
-> **Verified:** `cargo check` (0 warnings), **20 integration tests** against real PostgreSQL, and a live run of the
+> **Verified:** `cargo check` (0 warnings), **21 integration tests** against real PostgreSQL, and a live run of the
 > binary (`migrate` → `db:seed` → `serve` → login, paginated lists, validation/error bodies, self-delete guard,
 > Swagger UI). **Toolchain caveat:** the framework declares Rust ≥ 1.99; I could only get 1.97 in my sandbox and
 > built with `--ignore-rust-version`. It compiled and passed everything, and 1.99+ is a superset, but run
@@ -26,31 +26,53 @@ cargo test                        # per-test isolated database copies; needs CRE
 * Default admin: `admin@example.com` / `Admin@12345` (refused when `APP_ENV=production`; set `SEED_ADMIN_PASSWORD`)
 * Housekeeping: `cargo run -- tokens:purge` (scheduled daily; run `schedule:work` or a cron entry for `schedule:run`)
 
-## Structure
+## Architecture: Controller → Service → Repository → Model
 
 ```
-database/migrations/   users, roles, permissions, role_user, permission_role, access_tokens, refresh_tokens
-database/seeders/      rbac seeder (idempotent)
-docs/openapi.yaml      OpenAPI 3.1 document (hand-maintained - the framework has no generator)
-src/
-├── models/            User, Role, Permission, AccessToken, RefreshToken  (UUIDv7 keys, #[model])
-├── policies/          UserPolicy, RolePolicy, PermissionPolicy  (permission-backed #[policy] abilities)
-├── services/          access (permission lookup), tokens (issue / rotate / revoke)
-├── http/
-│   ├── guards.rs      ApiTokens  - stateless bearer-token RequestGuard
-│   ├── inputs/        validated request structs with #[validate(authorize(Policy::ability))]
-│   ├── handlers/      auth, users, roles, permissions, docs
-│   ├── responses.rs   explicit response structs (models are never serialised directly)
-│   ├── middleware/    security headers
-│   └── errors.rs      ApiError (status per variant)
-├── routes/api.rs      /api/v1/... with Throttle + Authenticate::via::<ApiTokens>()
-└── config/security.rs env-driven security knobs
-tests/                 auth.rs, rbac.rs (+ support helpers)
+Request ─► Controller ─► Service ─► Repository ─► Model ─► PostgreSQL
+              │             │            │
+        (HTTP only)   (business rules) (all queries)
+              ▼
+        Resource + ApiResponse + Message enum
 ```
 
-Layering follows the framework's guidance (models + policies + inputs + handlers, plain service
-functions) instead of the repository/service stack of the other versions: `laravel-rust` models already
-*are* the query layer, and its docs advise against wrapping them.
+| Layer | Path | Responsibility |
+|---|---|---|
+| Controller | `src/http/controllers/*_controller.rs` | Handles the request: extractors, policy authorisation, calls **one** service method, wraps the result in a Resource and an `ApiResponse`. No rules, no queries. |
+| Input (form request) | `src/http/inputs/` | Validation + `authorize(Policy::ability)` (403 before any validation runs) |
+| Service | `src/services/*_service.rs` | Business logic: lockout, token rotation/reuse detection, protected built-in roles, "can't delete yourself", transactions |
+| Repository | `src/repositories/*_repository.rs` | The **only** place that builds queries / calls `create!`, `update!`, relation `attach`/`sync`. Returns models |
+| Model | `src/models/` | `#[model]` structs (UUIDv7 keys) + tiny domain helpers (`can_authenticate`, `is_system`) |
+| Resource | `src/http/resources/` | Exact JSON shape of each model; models are never serialised directly |
+| Message enum | `src/enums/message.rs` | **Every** response/error message lives here as an enum variant - no string literals in controllers or services |
+| Response envelope | `src/http/api_response.rs` | `ApiResponse` - the one shape for success *and* failure |
+| Error mapping | `src/errors.rs` + `src/http/exception_handler.rs` | `ApiError` (status per variant, message from the enum) and one responder that puts *every* error (validation, 401/403/404/405/429/500) into the envelope |
+
+Services and repositories are stateless unit structs with `async` associated functions
+(`UserService::create(..)`, `UserRepository::find_with_access(..)`), so there is no wiring and no
+dependency container to maintain. Policies call `AccessService::allows(..)`.
+
+## Response format
+
+Every response - success or failure - looks like this, and `status_code` always equals the HTTP status:
+
+```json
+{
+  "status_code": 200,
+  "message": "Users retrieved successfully.",
+  "data": {
+    "result": [ { "id": "…", "email": "…", "roles": ["ROLE_ADMIN"] } ],
+    "pagination": { "current_page": 1, "per_page": 20, "total": 2, "last_page": 1,
+                    "has_more_pages": false, "next_page_url": null, "prev_page_url": null }
+  }
+}
+```
+
+* `data.result` - the payload (an object, an array for lists, or `null` for deletes / logout / errors)
+* `data.pagination` - only on lists (`?page=1&size=20`, size clamped to 100)
+* `data.errors` - only on `422`, `{ "field": ["message", …] }`
+
+Adding a message = add a variant to `Message` and its text in `Message::text()`; nothing else changes.
 
 ## Security design
 
@@ -82,9 +104,7 @@ functions) instead of the repository/service stack of the other versions: `larav
 
 ## Differences from the other backends
 
-* Responses and errors use the framework's **native JSON**: resources are returned directly (no
-  `{success,data}` envelope), lists use the Laravel paginator shape (`data`, `current_page`, `total`, …),
-  errors are `{"message", "errors"?}`, and validation failures are **422**.
+* The response envelope is `{status_code, message, data.result}` (the Axum/Laravel-PHP versions use `{success, message, data}`).
 * bcrypt instead of Argon2id (framework limitation).
 * The OpenAPI spec is written by hand; keep `docs/openapi.yaml` in sync when you add routes.
 * Production checklist: `APP_ENV=production`, strong `SEED_ADMIN_PASSWORD`, `CACHE_STORE=redis`, HTTPS only,

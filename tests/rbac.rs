@@ -81,9 +81,9 @@ async fn admin_manages_users_end_to_end(app: Application) -> laravel::Result<()>
     )
     .await;
     assert_eq!(status, 201, "{created}");
-    let id = created["id"].as_str().unwrap().to_owned();
-    assert_eq!(created["roles"], json!(["ROLE_USER"]));
-    assert!(created.get("password").is_none());
+    let id = result(&created)["id"].as_str().unwrap().to_owned();
+    assert_eq!(result(&created)["roles"], json!(["ROLE_USER"]));
+    assert!(result(&created).get("password").is_none());
 
     let (status, updated) = put(
         &app,
@@ -93,7 +93,7 @@ async fn admin_manages_users_end_to_end(app: Application) -> laravel::Result<()>
     )
     .await;
     assert_eq!(status, 200, "{updated}");
-    assert_eq!(updated["full_name"], "Renamed");
+    assert_eq!(result(&updated)["full_name"], "Renamed");
 
     assert_eq!(delete(&app, &format!("/api/v1/users/{id}"), Some(&admin)).await.0, 200);
     assert_eq!(get(&app, &format!("/api/v1/users/{id}"), Some(&admin)).await.0, 404);
@@ -104,7 +104,7 @@ async fn admin_manages_users_end_to_end(app: Application) -> laravel::Result<()>
 async fn admin_cannot_delete_themselves_and_unknown_ids_are_404(app: Application) -> laravel::Result<()> {
     let admin = admin_token(&app).await;
     let (_, me) = get(&app, "/api/v1/auth/me", Some(&admin)).await;
-    let my_id = me["id"].as_str().unwrap();
+    let my_id = result(&me)["id"].as_str().unwrap();
 
     assert_eq!(delete(&app, &format!("/api/v1/users/{my_id}"), Some(&admin)).await.0, 400);
     assert_eq!(get(&app, "/api/v1/users/6f1b6a4e-5d3c-4e9e-9a41-0f5f2d6a9b11", Some(&admin)).await.0, 404);
@@ -117,18 +117,18 @@ async fn roles_and_permissions_crud_with_guardrails(app: Application) -> laravel
 
     let (status, perm) = post(&app, "/api/v1/permissions", Some(&admin), json!({ "name": "reports:read", "description": "Read reports" })).await;
     assert_eq!(status, 201, "{perm}");
-    let perm_id = perm["id"].as_str().unwrap().to_owned();
+    let perm_id = result(&perm)["id"].as_str().unwrap().to_owned();
     assert_eq!(post(&app, "/api/v1/permissions", Some(&admin), json!({ "name": "reports:read" })).await.0, 422);
     assert_eq!(post(&app, "/api/v1/permissions", Some(&admin), json!({ "name": "Bad Name" })).await.0, 422);
 
     let (status, role) = post(&app, "/api/v1/roles", Some(&admin), json!({ "name": "ROLE_MANAGER", "description": "Manager" })).await;
     assert_eq!(status, 201, "{role}");
-    let role_id_new = role["id"].as_str().unwrap().to_owned();
+    let role_id_new = result(&role)["id"].as_str().unwrap().to_owned();
     assert_eq!(post(&app, "/api/v1/roles", Some(&admin), json!({ "name": "role_lower" })).await.0, 422);
 
     let (status, assigned) = patch(&app, &format!("/api/v1/roles/{role_id_new}/permissions"), Some(&admin), json!({ "permission_ids": [perm_id] })).await;
     assert_eq!(status, 200, "{assigned}");
-    assert_eq!(assigned["permissions"], json!(["reports:read"]));
+    assert_eq!(result(&assigned)["permissions"], json!(["reports:read"]));
 
     // Built-in roles / permissions are protected.
     let admin_role = role_id(&app, &admin, "ROLE_ADMIN").await;
@@ -137,5 +137,59 @@ async fn roles_and_permissions_crud_with_guardrails(app: Application) -> laravel
     // Custom ones can be deleted.
     assert_eq!(delete(&app, &format!("/api/v1/roles/{role_id_new}"), Some(&admin)).await.0, 200);
     assert_eq!(delete(&app, &format!("/api/v1/permissions/{perm_id}"), Some(&admin)).await.0, 200);
+    Ok(())
+}
+
+#[laravel::test]
+async fn every_response_uses_the_status_message_data_result_envelope(app: Application) -> laravel::Result<()> {
+    let admin = admin_token(&app).await;
+
+    // Success: object result.
+    let (status, body) = get(&app, "/api/v1/auth/me", Some(&admin)).await;
+    assert_eq!((status, body["status_code"].as_u64()), (200, Some(200)));
+    assert_eq!(body["message"], "Profile retrieved successfully.");
+    assert_eq!(result(&body)["email"], ADMIN_EMAIL);
+
+    // Success: created.
+    let (status, body) = post(&app, "/api/v1/permissions", Some(&admin), json!({ "name": "reports:read" })).await;
+    assert_eq!((status, body["status_code"].as_u64()), (201, Some(201)));
+    assert_eq!(body["message"], "Permission created successfully.");
+
+    // Success: list = array result + pagination meta.
+    let (status, body) = get(&app, "/api/v1/permissions?size=5", Some(&admin)).await;
+    assert_eq!(status, 200);
+    assert!(result(&body).is_array());
+    assert_eq!(body["data"]["pagination"]["per_page"], 5);
+    assert!(body["data"]["pagination"]["total"].as_u64().unwrap() >= 13);
+
+    // Success without a payload: result is null.
+    let (status, body) = post(&app, "/api/v1/auth/logout", None, json!({ "refresh_token": "x".repeat(30) })).await;
+    assert_eq!(status, 200);
+    assert!(result(&body).is_null());
+    assert_eq!(body["message"], "Logged out successfully.");
+
+    // Failures share the envelope: validation (with field errors), auth, not found.
+    let (status, body) = post(&app, "/api/v1/auth/register", None, json!({ "full_name": "x", "email": "bad", "password": "weak" })).await;
+    assert_eq!((status, body["status_code"].as_u64()), (422, Some(422)));
+    assert_eq!(body["message"], "The given data was invalid.");
+    assert!(result(&body).is_null());
+    assert!(body["data"]["errors"]["password"].is_array());
+
+    let (status, body) = login(&app, ADMIN_EMAIL, "WrongPassw0rd").await;
+    assert_eq!((status, body["status_code"].as_u64()), (401, Some(401)));
+    assert_eq!(body["message"], "Invalid email or password.");
+
+    let (status, body) = get(&app, "/api/v1/auth/me", None).await;
+    assert_eq!((status, body["status_code"].as_u64()), (401, Some(401)));
+    assert_eq!(body["message"], "Authentication is required to access this resource.");
+
+    let (status, body) = get(&app, "/api/v1/users/6f1b6a4e-5d3c-4e9e-9a41-0f5f2d6a9b11", Some(&admin)).await;
+    assert_eq!((status, body["status_code"].as_u64()), (404, Some(404)));
+    assert_eq!(body["message"], "The requested resource was not found.");
+
+    let user = register(&app, "plain.envelope@example.com").await;
+    let (status, body) = get(&app, "/api/v1/users", Some(user["access_token"].as_str().unwrap())).await;
+    assert_eq!((status, body["status_code"].as_u64()), (403, Some(403)));
+    assert_eq!(body["message"], "You do not have permission to perform this action.");
     Ok(())
 }

@@ -48,10 +48,15 @@ pub async fn login(app: &Application, email: &str, password: &str) -> (u16, Valu
     post(app, "/api/v1/auth/login", None, json!({ "email": email, "password": password })).await
 }
 
+/// `data.result` of an API envelope.
+pub fn result(body: &Value) -> &Value {
+    &body["data"]["result"]
+}
+
 pub async fn admin_token(app: &Application) -> String {
     let (status, body) = login(app, ADMIN_EMAIL, ADMIN_PASSWORD).await;
     assert_eq!(status, 200, "{body}");
-    body["access_token"].as_str().unwrap().to_owned()
+    result(&body)["access_token"].as_str().unwrap().to_owned()
 }
 
 /// Registers a user and returns the whole auth payload.
@@ -64,16 +69,14 @@ pub async fn register(app: &Application, email: &str) -> Value {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    body
+    result(&body).clone()
 }
 
 pub async fn role_id(app: &Application, admin: &str, name: &str) -> String {
     let (_, body) = get(app, "/api/v1/roles?size=100", Some(admin)).await;
-    body["data"]
+    result(&body)
         .as_array()
-        .or(body["items"].as_array())
-        .or(body["content"].as_array())
-        .expect("paginated roles")
+        .expect("roles list")
         .iter()
         .find(|role| role["name"] == name)
         .expect("role exists")["id"]
